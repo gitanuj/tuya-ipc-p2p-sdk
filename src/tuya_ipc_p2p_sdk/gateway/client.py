@@ -44,6 +44,7 @@ _RTC_CONFIG_API = "m.ipc.v4.rtc.config.get"
 _HOME_LIST_API = "tuya.m.location.list"
 _DEVICE_LIST_API = "tuya.m.my.group.device.list"
 _SHARED_DEVICE_LIST_API = "tuya.m.my.shared.device.list"
+_PUBLISH_DATA_POINTS_API = "tuya.m.device.dp.publish"
 
 
 def _encrypt_password(modulus_decimal: str, exponent: str, password_md5: str) -> str:
@@ -352,6 +353,29 @@ class GatewayClient:
                 seen.add(device.device_id)
                 devices.append(device)
         return devices
+
+    async def async_publish_data_points(
+        self, session: AccountSession, device_id: str, data_points: dict[str, JsonValue]
+    ) -> None:
+        """
+        Ask the cloud to set data points on a device.
+
+        The cloud relays the values to the device, which applies them and
+        reports its new state back; the device list shows that state a moment
+        later. Values have to be in the type the device's schema gives the
+        data point — an enum is a string, not a number. The call works for a
+        device that another account shared with this one.
+        """
+        await self.async_call(
+            _PUBLISH_DATA_POINTS_API,
+            "1.0",
+            {
+                "devId": device_id,
+                "gwId": device_id,
+                "dps": dump_json(data_points).decode(),
+            },
+            session,
+        )
 
     async def async_discover_cameras(self, session: AccountSession) -> list[TuyaDevice]:
         """

@@ -395,3 +395,35 @@ async def test_a_listed_device_carries_its_data_points_and_firmware_version(gate
     assert second.firmware_version == "4.5.6"
     assert third.data_points == {}
     assert third.firmware_version is None
+
+
+async def test_publishing_data_points_posts_them_as_a_json_string(gateway, monkeypatch):
+    posted: list[object] = []
+    original = GatewayClient.async_call
+
+    async def recording_call(self, api, version, post, session=None, extra_params=None):
+        posted.append((api, version, post))
+        return await original(self, api, version, post, session, extra_params)
+
+    monkeypatch.setattr(GatewayClient, "async_call", recording_call)
+    gateway.results["tuya.m.device.dp.publish"] = True
+    await GatewayClient().async_publish_data_points(
+        ACCOUNT, "exampledevice000000001", {"104": False, "106": "2"}
+    )
+    assert posted == [
+        (
+            "tuya.m.device.dp.publish",
+            "1.0",
+            {
+                "devId": "exampledevice000000001",
+                "gwId": "exampledevice000000001",
+                "dps": '{"104":false,"106":"2"}',
+            },
+        )
+    ]
+
+
+async def test_a_refused_publish_is_raised(gateway):
+    gateway.errors["tuya.m.device.dp.publish"] = ("PERMISSION_DENIED", "no")
+    with pytest.raises(TuyaIpcP2pGatewayError):
+        await GatewayClient().async_publish_data_points(ACCOUNT, "exampledevice000000001", {})
