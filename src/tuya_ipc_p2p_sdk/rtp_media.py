@@ -17,6 +17,11 @@ one RTP packet behind a small header::
 
 All integers are little-endian. Video key frames carry an eight-byte extension,
 ``type u16 | width u16 | height u16 | fps u16``; other video packets carry none.
+Every audio packet carries one of the same size,
+``type u16 | sample rate u16 | u16 | u16``, whose sample rate is an index into
+the rates the vendor SDK enumerates. What its last two fields mean — they are
+the sample width and the channel count in some order — has not been pinned
+down, and every device seen so far sends mono.
 
 A message is not aligned to the encrypted records that transport it: a record
 ends where the sender's buffer did, and the next record continues the message.
@@ -29,6 +34,11 @@ from .exceptions import TuyaIpcP2pProtocolError
 from .models import MediaMessage, VideoParameters
 
 VIDEO_EXTENSION_TYPE = 1
+AUDIO_EXTENSION_TYPE = 2
+
+# The sample rates an audio extension can name, in the order the vendor SDK
+# enumerates them.
+_AUDIO_SAMPLE_RATES = (8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000)
 
 _FIXED_HEADER_LENGTH = 24
 _LENGTH_FIELD_LENGTH = 4
@@ -38,6 +48,8 @@ _RTP_HEADER_LENGTH = 12
 _RTP_VERSION_MASK = 0xC0
 _RTP_VERSION = 0x80
 _RTP_MARKER_FLAG = 0x80
+_RTP_PAYLOAD_TYPE_MASK = 0x7F
+_AUDIO_EXTENSION_LENGTH = 4
 _VIDEO_EXTENSION_LENGTH = 8
 
 
@@ -76,6 +88,7 @@ def read_media_message(buffer: bytes | bytearray) -> tuple[MediaMessage | None, 
             marker=bool(rtp[1] & _RTP_MARKER_FLAG),
             rtp_timestamp=int.from_bytes(rtp[4:8], "big"),
             payload=_rtp_payload(rtp),
+            payload_type=rtp[1] & _RTP_PAYLOAD_TYPE_MASK,
         ),
         end,
     )
@@ -106,3 +119,15 @@ def parse_video_parameters(extension: bytes) -> VideoParameters | None:
         height=int.from_bytes(extension[4:6], "little"),
         fps=int.from_bytes(extension[6:8], "little"),
     )
+
+
+def parse_audio_sample_rate(extension: bytes) -> int | None:
+    """Read the sample rate out of an audio packet's extension."""
+    if len(extension) < _AUDIO_EXTENSION_LENGTH:
+        return None
+    if int.from_bytes(extension[0:2], "little") != AUDIO_EXTENSION_TYPE:
+        return None
+    index = int.from_bytes(extension[2:4], "little")
+    if index >= len(_AUDIO_SAMPLE_RATES):
+        return None
+    return _AUDIO_SAMPLE_RATES[index]

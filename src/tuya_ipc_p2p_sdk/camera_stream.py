@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 from .const import LOGGER
 from .exceptions import TuyaIpcP2pDeviceBusyError
+from .models import VideoFrame
 from .motion_detector import DEFAULT_SENSITIVITY, MotionDetector
 from .stream_session import StreamSession
 
@@ -16,7 +17,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
 
     from .client import TuyaIpcP2pClient
-    from .models import VideoFrame
+    from .models import AudioFrame
 
 DEFAULT_RETRY_MIN_SECONDS = 3.0
 DEFAULT_RETRY_MAX_SECONDS = 60.0
@@ -60,7 +61,8 @@ class CameraStream:
     A camera sends either JPEG images, read through ``async_frames`` and
     ``last_frame``, or an H.264/H.265 stream, read through
     ``async_video_frames`` and ``last_keyframe``. Motion is estimated from the
-    JPEG images only.
+    JPEG images only. A camera with a microphone sends its audio beside the
+    video, and ``async_media_frames`` yields the two together.
     """
 
     def __init__(  # noqa: PLR0913, PLR0917 -- one knob per timing the device imposes
@@ -90,8 +92,10 @@ class CameraStream:
         self._last_failure_type: type[BaseException] | None = None
         self._motion = MotionDetector(self._on_motion, motion_sensitivity)
         self._subscribers: set[asyncio.Queue[bytes]] = set()
-        self._video_subscribers: set[asyncio.Queue[VideoFrame | None]] = set()
-        self._video_lagging: set[asyncio.Queue[VideoFrame | None]] = set()
+        self._video_subscribers: set[asyncio.Queue[VideoFrame | AudioFrame | None]] = set()
+        self._video_lagging: set[asyncio.Queue[VideoFrame | AudioFrame | None]] = set()
+        self._audio_subscribers: set[asyncio.Queue[VideoFrame | AudioFrame | None]] = set()
+        self._last_audio_frame: AudioFrame | None = None
         self._video_backlog: list[VideoFrame] = []
         self._video_backlog_bytes = 0
         self._last_keyframe: VideoFrame | None = None
@@ -158,6 +162,18 @@ class CameraStream:
         """The codec of the video stream, or ``None`` while there is none."""
         keyframe = self._last_keyframe
         return keyframe.codec if keyframe is not None else None
+
+    @property
+    def audio_codec(self) -> str | None:
+        """The codec of the audio the session is sending, or ``None`` while there is none."""
+        frame = self._last_audio_frame
+        return frame.codec if frame is not None else None
+
+    @property
+    def audio_sample_rate(self) -> int | None:
+        """The sample rate of that audio, or ``None`` while there is none."""
+        frame = self._last_audio_frame
+        return frame.sample_rate if frame is not None else None
 
     @property
     def viewer_count(self) -> int:
@@ -263,11 +279,32 @@ class CameraStream:
         session does — a new session is a new stream, with parameter sets of
         its own — and the consumer subscribes again for the next one.
         """
-        queue: asyncio.Queue[VideoFrame | None] = asyncio.Queue(
+        async for frame in self._async_subscribe(audio=False):
+            if isinstance(frame, VideoFrame):
+                yield frame
+
+    async def async_media_frames(self) -> AsyncIterator[VideoFrame | AudioFrame]:
+        """
+        Yield the camera's video and audio together, in the order they arrive.
+
+        The video behaves as it does in ``async_video_frames``. Audio joins it
+        from the moment the consumer subscribes: none is replayed with the
+        frames since the last key frame, and a consumer that falls behind
+        loses audio first, since a gap in it is heard for a moment while a
+        missing video frame corrupts the picture until the next key frame.
+        """
+        async for frame in self._async_subscribe(audio=True):
+            yield frame
+
+    async def _async_subscribe(self, *, audio: bool) -> AsyncIterator[VideoFrame | AudioFrame]:
+        """Yield one consumer's frames, from the backlog and then as they arrive."""
+        queue: asyncio.Queue[VideoFrame | AudioFrame | None] = asyncio.Queue(
             maxsize=_VIDEO_SUBSCRIBER_QUEUE_SIZE
         )
         backlog = list(self._video_backlog)
         self._video_subscribers.add(queue)
+        if audio:
+            self._audio_subscribers.add(queue)
         if not backlog:
             # Nothing to start decoding from yet: skip ahead to the next key
             # frame rather than hand over frames that depend on a missed one.
@@ -283,6 +320,7 @@ class CameraStream:
         finally:
             self._video_subscribers.discard(queue)
             self._video_lagging.discard(queue)
+            self._audio_subscribers.discard(queue)
 
     async def async_frames(self) -> AsyncIterator[bytes]:
         """
@@ -379,7 +417,9 @@ class CameraStream:
         config = await self._client.async_stream_config(self._device_id, self._local_key)
         identity = await self._client.async_mqtt_identity()
         uid = await self._client.async_uid()
-        session = StreamSession(config, identity, uid, self._on_frame, self._on_video_frame)
+        session = StreamSession(
+            config, identity, uid, self._on_frame, self._on_video_frame, self._on_audio_frame
+        )
         self._session = session
         try:
             await session.async_start()
@@ -467,6 +507,17 @@ class CameraStream:
         if not was_streaming:
             self._notify_state()
 
+    def _on_audio_frame(self, frame: AudioFrame) -> None:
+        """Publish one run of audio samples to the consumers that asked for audio."""
+        self._last_audio_frame = frame
+        for queue in self._audio_subscribers:
+            # A consumer waiting for a key frame has no picture to put the
+            # sound to, and one whose queue is full is better off losing
+            # audio than being restarted over it.
+            if queue in self._video_lagging or queue.full():
+                continue
+            queue.put_nowait(frame)
+
     def _remember_video_frame(self, frame: VideoFrame) -> None:
         """Keep the frames since the last key frame for consumers that join later."""
         if frame.keyframe:
@@ -491,6 +542,7 @@ class CameraStream:
         self._video_backlog = []
         self._video_backlog_bytes = 0
         self._last_keyframe = None
+        self._last_audio_frame = None
         self._video_lagging.clear()
         for queue in self._video_subscribers:
             while not queue.empty():
@@ -515,4 +567,5 @@ class CameraStream:
         await self.async_stop()
         self._subscribers.clear()
         self._video_subscribers.clear()
+        self._audio_subscribers.clear()
         self._state_listeners.clear()

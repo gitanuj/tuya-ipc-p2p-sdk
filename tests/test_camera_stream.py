@@ -4,7 +4,7 @@ import pytest
 
 from tuya_ipc_p2p_sdk.camera_stream import CameraStream
 from tuya_ipc_p2p_sdk.exceptions import TuyaIpcP2pDeviceBusyError, TuyaIpcP2pSessionError
-from tuya_ipc_p2p_sdk.models import MqttIdentity, VideoFrame
+from tuya_ipc_p2p_sdk.models import AudioFrame, MqttIdentity, VideoFrame
 
 IDENTITY = MqttIdentity("m1-us.lifeaiot.com", 8883, "client-id", "username", "password")
 
@@ -16,7 +16,8 @@ class FakeStreamSession:
     fail_on_start = 0
     refuse_as_busy = False
 
-    def __init__(self, config, identity, uid, on_frame, on_video=None):
+    def __init__(self, config, identity, uid, on_frame, on_video=None, on_audio=None):
+        self.on_audio = on_audio
         self.config = config
         self.identity = identity
         self.uid = uid
@@ -41,6 +42,9 @@ class FakeStreamSession:
     def emit_video(self, frame: VideoFrame) -> None:
         self.frame_count += 1
         self.on_video(frame)
+
+    def emit_audio(self, frame: AudioFrame) -> None:
+        self.on_audio(frame)
 
     async def async_wait_closed(self) -> str:
         return await asyncio.shield(self._ended)
@@ -457,4 +461,82 @@ async def test_a_backlog_too_long_to_replay_is_dropped(sessions, monkeypatch):
     assert (await asyncio.wait_for(pending, 3)).data[0] == 5
     assert (await anext(iterator)).data[0] == 6
     await iterator.aclose()
+    await stream.async_close()
+
+
+def audio_frame(index: int) -> AudioFrame:
+    return AudioFrame(
+        codec="pcm_alaw",
+        data=bytes([index % 256]) * 256,
+        timestamp_ms=1_700_000_000_000 + index * 16,
+        sample_rate=16000,
+        channels=1,
+    )
+
+
+async def test_media_subscribers_receive_audio_between_the_video_frames(sessions):
+    stream = build_stream()
+    await stream.async_start()
+    await wait_for(lambda: sessions.instances)
+    session = sessions.instances[0]
+    assert stream.audio_codec is None
+    assert stream.audio_sample_rate is None
+    session.emit_video(video_frame(0, keyframe=True))
+
+    received: list[object] = []
+    video_only: list[object] = []
+
+    async def consume(source, into):
+        async for frame in source:
+            into.append(frame)
+
+    media = asyncio.create_task(consume(stream.async_media_frames(), received))
+    video = asyncio.create_task(consume(stream.async_video_frames(), video_only))
+    await wait_for(lambda: len(received) == 1 and len(video_only) == 1)
+    assert stream.viewer_count == 2
+    session.emit_audio(audio_frame(0))
+    session.emit_video(video_frame(1))
+    session.emit_audio(audio_frame(1))
+    await wait_for(lambda: len(received) == 4 and len(video_only) == 2)
+    assert [type(frame).__name__ for frame in received] == [
+        "VideoFrame",
+        "AudioFrame",
+        "VideoFrame",
+        "AudioFrame",
+    ]
+    assert all(isinstance(frame, VideoFrame) for frame in video_only)
+    assert stream.audio_codec == "pcm_alaw"
+    assert stream.audio_sample_rate == 16000
+
+    await session.async_close()
+    await asyncio.gather(media, video)
+    assert stream.audio_codec is None
+    await stream.async_close()
+
+
+async def test_audio_is_held_back_until_a_key_frame_and_dropped_when_the_queue_is_full(
+    sessions, monkeypatch
+):
+    monkeypatch.setattr("tuya_ipc_p2p_sdk.camera_stream._VIDEO_SUBSCRIBER_QUEUE_SIZE", 2)
+    stream = build_stream()
+    await stream.async_start()
+    await wait_for(lambda: sessions.instances)
+    session = sessions.instances[0]
+
+    source = stream.async_media_frames()
+    first = asyncio.create_task(anext(source))
+    await wait_for(lambda: stream.viewer_count == 1)
+    session.emit_audio(audio_frame(0))
+    key = video_frame(0, keyframe=True)
+    session.emit_video(key)
+    assert await first is key
+
+    session.emit_audio(audio_frame(1))
+    session.emit_audio(audio_frame(2))
+    session.emit_audio(audio_frame(3))
+    assert (await anext(source)).timestamp_ms == audio_frame(1).timestamp_ms
+    assert (await anext(source)).timestamp_ms == audio_frame(2).timestamp_ms
+    session.emit_video(video_frame(1))
+    assert (await anext(source)).keyframe is False
+    await source.aclose()
     await stream.async_close()

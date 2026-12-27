@@ -7,6 +7,7 @@ import contextlib
 import time
 from typing import TYPE_CHECKING
 
+from .audio_depacketizer import AudioDepacketizer
 from .const import CLOSE_REASON_BUSY, LOGGER
 from .control import auth_credential, is_control, parse_control, start_sequence
 from .crypto import decrypt_record, encrypt_record, random_alphanumeric
@@ -26,14 +27,14 @@ from .signaling import (
     relay_candidate_frame,
     relay_offer_frame,
 )
-from .transport import VIDEO_CONVERSATION, IceResponder, RelaySession
+from .transport import AUDIO_CONVERSATION, VIDEO_CONVERSATION, IceResponder, RelaySession
 from .video_depacketizer import VideoDepacketizer
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from .json_types import JsonValue
-    from .models import MqttIdentity, RelayToken, StreamConfig, VideoFrame
+    from .models import AudioFrame, MqttIdentity, RelayToken, StreamConfig, VideoFrame
     from .signaling import SdpOffer
     from .transport.ice_responder import DatagramAddress
 
@@ -61,12 +62,14 @@ class StreamSession:
         uid: str,
         on_frame: Callable[[bytes], None],
         on_video: Callable[[VideoFrame], None] | None = None,
+        on_audio: Callable[[AudioFrame], None] | None = None,
     ) -> None:
         """
         Bind the session to one config and the callbacks its frames go to.
 
         A camera sends either JPEG images, which go to ``on_frame``, or an
-        H.264/H.265 stream, whose access units go to ``on_video``.
+        H.264/H.265 stream, whose access units go to ``on_video``. What its
+        microphone hears goes to ``on_audio``.
         """
         loop = asyncio.get_running_loop()
         self._config = config
@@ -74,8 +77,10 @@ class StreamSession:
         self._uid = uid
         self._on_frame = on_frame
         self._on_video = on_video
+        self._on_audio = on_audio
         self._reassembler = JpegReassembler()
         self._depacketizer = VideoDepacketizer()
+        self._audio_depacketizer = AudioDepacketizer()
         self._candidates: list[str] = []
         self._candidate_tasks: set[asyncio.Task[None]] = set()
         self._moto: MotoClient | None = None
@@ -125,6 +130,8 @@ class StreamSession:
         self._relay = await self._async_dial_relay(token, offer.aes_key)
         self._relay.set_close_handler(self._on_relay_closed)
         self._relay.set_message_handler(VIDEO_CONVERSATION, self._on_media_record)
+        if self._on_audio is not None:
+            self._relay.set_message_handler(AUDIO_CONVERSATION, self._on_audio_record)
         self._tunnel_signaling(offer, trace_id, token)
         self._send_channel_zero(offer.aes_key, answer.aes_key)
 
@@ -306,6 +313,20 @@ class StreamSession:
                 )
             if self._on_video is not None:
                 self._on_video(video_frame)
+
+    def _on_audio_record(self, record: bytes) -> None:
+        """Decrypt one audio record and publish the samples it carries."""
+        on_audio = self._on_audio
+        if on_audio is None:
+            return
+        try:
+            plaintext = decrypt_record(self._answer_key, record)
+        except TuyaIpcP2pError:
+            return
+        if is_control(plaintext):
+            return
+        for audio_frame in self._audio_depacketizer.push(plaintext):
+            on_audio(audio_frame)
 
     def _on_answer(self, sdp: str) -> None:
         """Resolve the answer the start sequence is waiting on."""

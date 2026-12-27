@@ -41,7 +41,7 @@ answer.
 | MJPEG frames, reassembled by chunk offset | ✅ |
 | Supervised reconnects, stall detection, backoff | ✅ |
 | Motion derived from frame sizes | ✅ |
-| Audio (conversation 2) | ⚠️ received and discarded |
+| Audio (conversation 2), handed over as G.711 samples with capture times | ✅ BM04, A-law 16 kHz mono; µ-law implemented, not exercised against hardware |
 | The channel-0 control surface | ⚠️ decoded but not exposed |
 | H.265 video (RTP-framed, RFC 7798), handed over as Annex-B access units | ✅ BM04, 1080p |
 | H.264 video (RTP-framed, RFC 6184) | ⚠️ implemented, not exercised against hardware |
@@ -131,6 +131,23 @@ video; motion is estimated for cameras that send JPEG images only.
 ```python
 async for frame in stream.async_video_frames():
     print(frame.codec, len(frame.data), "key" if frame.keyframe else "")
+```
+
+A camera with a microphone sends its audio beside the video.
+`async_media_frames()` yields both in the order they arrive: the same
+`VideoFrame` access units, and between them `AudioFrame` runs of G.711 samples
+(`pcm_alaw` or `pcm_mulaw`, with the sample rate the camera announced). Both
+carry `timestamp_ms`, the capture time on the camera's clock, which is what a
+muxer needs to keep sound and picture in step. Audio starts when the consumer
+subscribes, and a consumer that falls behind loses audio before video. The SDK
+does not decode or re-encode audio.
+
+```python
+from tuya_ipc_p2p_sdk import AudioFrame
+
+async for frame in stream.async_media_frames():
+    if isinstance(frame, AudioFrame):
+        print(frame.codec, frame.sample_rate, len(frame.data))
 ```
 
 Runnable scripts live in [`examples/`](./examples).

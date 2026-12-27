@@ -2,7 +2,11 @@ import pytest
 
 from tuya_ipc_p2p_sdk.exceptions import TuyaIpcP2pProtocolError
 from tuya_ipc_p2p_sdk.models import VideoParameters
-from tuya_ipc_p2p_sdk.rtp_media import parse_video_parameters, read_media_message
+from tuya_ipc_p2p_sdk.rtp_media import (
+    parse_audio_sample_rate,
+    parse_video_parameters,
+    read_media_message,
+)
 
 CAPTURE_MS = 1_700_000_000_000
 
@@ -97,3 +101,47 @@ def test_reads_the_stream_parameters_of_a_key_frame():
 @pytest.mark.parametrize("extension", [b"", b"\x01\x00\x80\x07", bytes(8), b"\x02" + bytes(7)])
 def test_an_extension_of_another_kind_announces_nothing(extension):
     assert parse_video_parameters(extension) is None
+
+
+def audio_extension(rate_index: int = 3) -> bytes:
+    return b"".join(value.to_bytes(2, "little") for value in (2, rate_index, 0, 1))
+
+
+def audio_message(
+    payload: bytes,
+    *,
+    payload_type: int = 8,
+    capture_ms: int = CAPTURE_MS,
+    extension: bytes | None = None,
+) -> bytes:
+    extension = audio_extension() if extension is None else extension
+    rtp = bytes([0x80, payload_type]) + bytes(10) + payload
+    return (
+        (5).to_bytes(2, "little")
+        + (1).to_bytes(2, "little")
+        + bytes(4)
+        + capture_ms.to_bytes(8, "little")
+        + len(extension).to_bytes(4, "little")
+        + bytes(4)
+        + extension
+        + len(rtp).to_bytes(4, "little")
+        + rtp
+    )
+
+
+def test_a_message_reports_its_rtp_payload_type():
+    message, _ = read_media_message(audio_message(b"samples"))
+    assert message is not None
+    assert message.payload_type == 8
+    assert message.payload == b"samples"
+
+
+@pytest.mark.parametrize(("index", "rate"), [(0, 8000), (3, 16000), (8, 48000)])
+def test_an_audio_extension_names_the_sample_rate(index, rate):
+    assert parse_audio_sample_rate(audio_extension(index)) == rate
+
+
+def test_an_extension_that_is_not_audio_names_no_sample_rate():
+    assert parse_audio_sample_rate(b"") is None
+    assert parse_audio_sample_rate(video_extension(1920, 1080, 25)) is None
+    assert parse_audio_sample_rate(audio_extension(9)) is None

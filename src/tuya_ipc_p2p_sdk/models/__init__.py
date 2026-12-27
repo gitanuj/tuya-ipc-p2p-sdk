@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from .account_session import AccountSession
+from .audio_frame import AudioFrame
 from .media_message import MediaMessage
 from .mqtt_identity import MqttIdentity
 from .p2p_session import P2pSession
@@ -14,6 +15,7 @@ from .video_parameters import VideoParameters
 
 __all__ = [
     "AccountSession",
+    "AudioFrame",
     "MediaMessage",
     "MqttIdentity",
     "P2pSession",

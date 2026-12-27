@@ -5,7 +5,9 @@ import pytest
 import fake_mqtt
 from fake_relay import MEDIA_KEY, FakeRelay
 from test_media import jpeg, media_packet, record
+from test_rtp_media import CAPTURE_MS, audio_message
 from test_video_depacketizer import h265_frame, h265_key_frame
+from tuya_ipc_p2p_sdk.control import start_sequence
 from tuya_ipc_p2p_sdk.crypto import aes_ecb_encrypt, encrypt_record
 from tuya_ipc_p2p_sdk.exceptions import TuyaIpcP2pDeviceBusyError, TuyaIpcP2pSessionError
 from tuya_ipc_p2p_sdk.json_types import dump_json
@@ -284,6 +286,47 @@ async def test_video_is_counted_even_when_nothing_listens_for_it(broker, relay):
         relay.send_segment(segment)
     await start
     await wait_for(lambda: session.frame_count == 2)
+    await session.async_close()
+
+
+async def test_a_session_delivers_audio_beside_the_video(broker, relay):
+    frames = []
+    audio = []
+    session = StreamSession(
+        stream_config(relay.port), IDENTITY, UID, lambda _frame: None, frames.append, audio.append
+    )
+    start = await start_session(session, broker, relay)
+    for segment in video_segments():
+        relay.send_segment(segment)
+    await start
+    samples = bytes(range(256))
+    records = [
+        encrypt_record(ANSWER_KEY, audio_message(samples)),
+        b"not a record",
+        encrypt_record(ANSWER_KEY, start_sequence("credential")[0]),
+        encrypt_record(ANSWER_KEY, audio_message(samples, capture_ms=CAPTURE_MS + 16)),
+    ]
+    for index, payload in enumerate(records):
+        relay.send_segment(build_segment(2, CMD_PUSH, 0, 512, 0, index, 0, payload))
+
+    await wait_for(lambda: len(audio) == 2)
+    assert audio[0].data == samples
+    assert audio[0].sample_rate == 16000
+    assert audio[1].timestamp_ms == CAPTURE_MS + 16
+    assert session.frame_count == 2
+    await session.async_close()
+
+
+async def test_audio_nobody_listens_for_is_acknowledged_and_dropped(broker, relay):
+    session = StreamSession(stream_config(relay.port), IDENTITY, UID, lambda _frame: None)
+    start = await start_session(session, broker, relay)
+    for segment in video_segments():
+        relay.send_segment(segment)
+    await start
+    record = encrypt_record(ANSWER_KEY, audio_message(bytes(256)))
+    relay.send_segment(build_segment(2, CMD_PUSH, 0, 512, 0, 0, 0, record))
+    await wait_for(lambda: session.frame_count == 2)
+    session._on_audio_record(record)
     await session.async_close()
 
 

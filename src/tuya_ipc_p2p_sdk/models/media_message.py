@@ -13,7 +13,8 @@ class MediaMessage:
     ``timestamp_ms`` is the capture time the device stamped on the message,
     ``rtp_timestamp`` the one in the RTP header, which is what groups the
     packets of one access unit. ``extension`` is empty on every message but
-    the ones that announce stream parameters.
+    the ones that announce stream parameters. ``payload_type`` is the RTP
+    payload type, which is what tells the audio encodings apart.
     """
 
     timestamp_ms: int
@@ -21,3 +22,4 @@ class MediaMessage:
     marker: bool
     rtp_timestamp: int
     payload: bytes
+    payload_type: int = 0
