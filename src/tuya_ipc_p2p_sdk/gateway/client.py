@@ -24,6 +24,7 @@ from ..json_types import (
     JsonObject,
     JsonValue,
     dump_json,
+    optional_object,
     optional_str,
     parse_json_object,
     require_str,
@@ -386,4 +387,16 @@ def _parse_device(raw: JsonObject) -> TuyaDevice | None:
         local_key=local_key,
         product_id=optional_str(raw, "productId"),
         online=raw.get("isOnline") is not False,
+        firmware_version=_firmware_version(raw),
+        data_points=dict(optional_object(raw, "dps") or {}),
     )
+
+
+def _firmware_version(raw: JsonObject) -> str | None:
+    """Read the firmware version of the main module, falling back to the MCU's."""
+    modules = optional_object(raw, "moduleMap") or {}
+    for name in ("wifi", "mcu"):
+        version = optional_str(optional_object(modules, name) or {}, "verSw")
+        if version:
+            return version
+    return None

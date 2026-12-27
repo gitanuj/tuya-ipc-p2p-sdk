@@ -369,3 +369,29 @@ async def test_device_listing_survives_a_refused_shared_list(gateway):
     gateway.errors["tuya.m.my.shared.device.list"] = ("API_NOT_EXIST", "no")
     devices = await GatewayClient().async_list_devices(ACCOUNT)
     assert [device.device_id for device in devices] == ["owncamera000000000001"]
+
+
+async def test_a_listed_device_carries_its_data_points_and_firmware_version(gateway):
+    gateway.results["tuya.m.location.list"] = [{"gid": 1}]
+    gateway.results["tuya.m.my.group.device.list"] = [
+        {
+            "devId": "exampledevice000000001",
+            "localKey": "0123456789abcdef",
+            "dps": {"104": True, "106": "1", "142": 223},
+            "moduleMap": {"mcu": {"verSw": "1.0.0"}, "wifi": {"verSw": "1.2.3"}},
+        },
+        {
+            "devId": "exampledevice000000002",
+            "localKey": "0123456789abcdef",
+            "moduleMap": {"mcu": {"verSw": "4.5.6"}, "wifi": {}},
+        },
+        {"devId": "exampledevice000000003", "localKey": "0123456789abcdef", "dps": "none"},
+    ]
+    gateway.results["tuya.m.my.shared.device.list"] = []
+    first, second, third = await GatewayClient().async_list_devices(ACCOUNT)
+    assert first.data_points == {"104": True, "106": "1", "142": 223}
+    assert first.firmware_version == "1.2.3"
+    assert second.data_points == {}
+    assert second.firmware_version == "4.5.6"
+    assert third.data_points == {}
+    assert third.firmware_version is None
